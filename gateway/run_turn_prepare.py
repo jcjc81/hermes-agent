@@ -279,6 +279,10 @@ class GatewayTurnPrepareMixin:
             "api_mode": getattr(agent, "api_mode", None),
         }
         runtime["fallback_active"] = bool(getattr(agent, "_fallback_activated", False))
+        # model_aliases key_env binding (var NAME only): a Desktop/CLI resume of this chat reads the route
+        # from here and must rebuild on the alias's own key, not the provider default.
+        key_env = getattr(agent, "_api_key_env", None)
+        runtime["key_env"] = key_env.strip() if isinstance(key_env, str) else None
         runtime = {k: v for k, v in runtime.items() if v not in (None, "")}
         try:
             db = self._session_db._db

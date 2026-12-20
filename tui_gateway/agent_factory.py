@@ -172,6 +172,15 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.
         overrides["model_override"] = {
             "model": model, "provider": provider or None, "base_url": base_url or None, "api_mode": api_mode or None}
+        # A model_aliases key_env pick (env var NAME, never the value) is bound to the endpoint it was made
+        # on: take it from the same record the route came from (nested gateway_runtime, or the TUI's
+        # top-level keys while they name this exact endpoint). Otherwise the rebuild silently bills the
+        # provider's default key.
+        key_env = route.get("key_env")  # present only when the route IS the nested gateway_runtime
+        if not key_env and base_url and base_url == str(model_config.get("base_url") or "").strip():
+            key_env = model_config.get("key_env")
+        if isinstance(key_env, str) and key_env.strip() and base_url:
+            overrides["model_override"]["key_env"] = key_env.strip()
     if provider:
         overrides["provider_override"] = provider
     if isinstance(reasoning_config, dict):
@@ -205,6 +214,9 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
         # An empty dict is still a real (present) reasoning config.
         "reasoning_config": reasoning_config if isinstance(reasoning_config, dict) else None,
         "service_tier": getattr(agent, "service_tier", None),
+        # model_aliases key_env binding (the var NAME): resume restores it so the rebuilt agent stays on
+        # the alias's own key. Empty pops it, so switching off the alias clears the binding.
+        "key_env": key_env.strip() if isinstance(key_env := getattr(agent, "_api_key_env", None), str) else "",
     }
     for key, value in live.items():
         if value or isinstance(value, dict):
