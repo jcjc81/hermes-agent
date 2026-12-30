@@ -4,15 +4,15 @@ import pytest
 from scripts.releases import lanes as lane_set
 
 
-def test_the_default_builds_everything_but_termux():
-    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux"}
-    assert lane_set.select() == lane_set.DEFAULT
+def test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate():
+    assert not lane_set.has_bundles(["linux"])
+    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)
 
 
 @pytest.mark.parametrize("kwargs,expected", [
     # The request that motivated lanes: only the Windows bundles and the image, no tests.
     ({"only": ["windows", "docker"]}, {"windows", "docker"}),
-    ({"with_": ["termux"]}, set(lane_set.NAMES)),
+    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES) - {"light"}),
     ({"without": ["macos-arm64", "upgrade"]}, set(lane_set.DEFAULT) - {"macos-arm64", "upgrade"}),
     ({"only": ["windows"], "with_": ["smoke"], "without": ["windows"]}, {"smoke"}),
     ({"only": []}, set()),
@@ -36,6 +36,12 @@ def test_options_flatten_repeats_and_commas():
     assert lane_set.parse_list(None) is None
 
 
+def test_every_desktop_target_has_a_build_lane():
+    from scripts.releases.desktop_targets import MANIFEST_TARGETS
+    desktop = {target for target in lane_set.TARGET_LANE if not target.startswith("termux/")}
+    assert desktop == {f"{platform}/{arch}" for platform, arch in MANIFEST_TARGETS}
+
+
 def test_every_job_names_real_lanes():
     for job, needs in lane_set.JOB_LANES.items():
         assert needs <= {*lane_set.NAMES, *lane_set.DERIVED}, job
@@ -48,8 +54,8 @@ def test_every_job_names_real_lanes():
 def test_a_job_runs_only_when_every_lane_it_needs_is_on():
     windows_only = lane_set.jobs_to_run(["windows", "docker"])
     assert {job for job, runs in windows_only.items() if runs} == {
-        "docker", "publish-docker", "candidates-win32-arm64", "candidates-win32-x64",
-        "candidates-win32-bundle", "candidate-manifest", "publish-bundles"}
+        "archive-inputs", "docker", "publish-docker", "candidates-win32-arm64", "candidates-win32-x64",
+        "candidates-win32-bundle", "candidate-manifest", "publish-bundles", "publishable"}
     # A test lane for something that is not built is inert.
     assert not lane_set.jobs_to_run(["upgrade", "windows"])["transitions-darwin-arm64"]
     assert lane_set.jobs_to_run(["upgrade", "macos-arm64"])["transitions-darwin-arm64"]
@@ -60,8 +66,8 @@ def test_a_job_runs_only_when_every_lane_it_needs_is_on():
 
 
 def test_each_windows_lane_alone_builds_its_own_package_with_the_shared_jobs():
-    shared = {"candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle",
-              "candidate-manifest", "publish-bundles"}
+    shared = {"archive-inputs", "candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle",
+              "candidate-manifest", "publish-bundles", "publishable"}
     for lanes in (["windows"], ["windows-store"]):
         assert {job for job, runs in lane_set.jobs_to_run(lanes).items() if runs} == shared
     # The signed pipeline's test arms need the signed lane, never the Store one.
@@ -105,7 +111,7 @@ def test_a_pre_lanes_claim_reads_only_while_it_left_macos_intel_out():
     """Published pre-lanes claims carry includeMacosIntel:false; no build can honour true any more."""
     legacy = {"skipBundles": False, "skipTests": False}
     assert lane_set.claim_lanes({**legacy, "includeMacosIntel": False}) == lane_set.DEFAULT
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises(ValueError, match="invalid: it opts into macOS Intel.*no longer built"):
         lane_set.claim_lanes({**legacy, "includeMacosIntel": True})
 
 
@@ -128,3 +134,11 @@ def test_the_desktop_channel_moves_only_for_the_full_desktop_set():
     # A release that moves no channel is finished once public.
     assert lane_set.moves_channels(["docker"]) and lane_set.moves_channels(["windows", "macos-arm64"])
     assert not lane_set.moves_channels(["windows"]) and not lane_set.moves_channels([])
+
+
+def test_light_builds_on_every_canary_and_no_other_release():
+    assert "light" in lane_set.CANARY
+    for policy in ("stable", "commit"):
+        assert not lane_set.jobs_to_run(lane_set.NAMES, policy)["candidates-light"], policy
+        with pytest.raises(ValueError, match="light"):
+            lane_set.select(with_=["light"], policy=policy)

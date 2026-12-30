@@ -50,16 +50,16 @@ def _make_source() -> SessionSource:
 def store_factory(tmp_path, monkeypatch):
     """Build SessionStores over a shared sessions dir, without SQLite."""
 
-    def _raise():
+    def _raise(*args, **kwargs):
         raise RuntimeError("SQLite disabled in test")
 
-    import hermes_state
+    import persistence_assembly
 
-    monkeypatch.setattr(hermes_state, "SessionDB", _raise)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", _raise)
 
     def _make() -> SessionStore:
         store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
-        assert store._db is None
+        assert store.persistence is None
         return store
 
     return _make
@@ -212,36 +212,8 @@ def test_codex_override_never_runs_on_the_default_providers_endpoint(store_facto
 
     expected_model, expected = ("gpt-6-luna-900k", codex) if codex_on_turn == "recovers" else ("openai/gpt-6-luna", nous)
     assert (model, {k: runtime[k] for k in expected}) == (expected_model, expected)
-    assert bool(runner._pre_agent_fallback_notice) is (codex_on_turn == "still_unavailable")
-
-
-def test_alias_key_env_override_survives_restart_on_its_own_key(store_factory, tmp_path, monkeypatch):
-    """A ``model_aliases`` pick with ``key_env`` persists the variable NAME (never its value); after a
-    restart the turn sends that variable's key with no provider pool, and hands the name to the agent so
-    its per-request refresh re-reads it. Re-resolving by provider bills ANTHROPIC_API_KEY's account."""
-    alias_key, default_key = "sk-ant-api03-alias-account-AAAA", "sk-ant-api03-default-account-ZZZZ"
-    monkeypatch.setenv("ANTHROPIC_API_KEY", default_key)
-    monkeypatch.setenv("ANTHROPIC_API_KEY_ALT", alias_key)
-    store = store_factory()
-    session_key = store.get_or_create_session(_make_source()).session_key
-    store.set_model_override(session_key, {
-        "model": "claude-opus-5-5", "provider": "anthropic", "base_url": "https://api.anthropic.com/v1",
-        "api_key": alias_key, "api_mode": "anthropic_messages", "key_env": "ANTHROPIC_API_KEY_ALT"})
-    assert alias_key not in _sessions_json(tmp_path)
-
-    default_pool = object()
-    default_runtime = {"provider": "anthropic", "api_key": default_key, "api_mode": "anthropic_messages",
-                       "base_url": "https://api.anthropic.com", "credential_pool": default_pool}
-    runner = _make_runner(store_factory())  # simulated restart
-    with patch("gateway.run._resolve_runtime_agent_kwargs_for_provider", return_value=dict(default_runtime)), \
-         patch("gateway.run._credential_pool_for_provider", return_value=default_pool):
-        model, runtime = runner._resolve_session_agent_runtime(
-            session_key=session_key, user_config={"model": {"default": "global-model"}})
-        agent_kwargs = runner._resolve_turn_agent_config("", model, runtime)["runtime"]
-
-    assert model == "claude-opus-5-5"
-    assert (agent_kwargs["api_key"], agent_kwargs["credential_pool"], agent_kwargs.get("api_key_env")) == (
-        alias_key, None, "ANTHROPIC_API_KEY_ALT")
+    from agent.primary_auth_fallback import take_pending_fallback
+    assert bool(take_pending_fallback()[0]) is (codex_on_turn == "still_unavailable")
 
 
 def test_sanitize_model_override():

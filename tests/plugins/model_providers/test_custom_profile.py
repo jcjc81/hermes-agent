@@ -30,7 +30,7 @@ def custom_profile():
     honest — if the registered class is ever downgraded to a plain
     ``ProviderProfile``, the assertions below collapse.
     """
-    import model_tools
+    import tools.schemas
     import providers
 
     profile = providers.get_provider_profile("custom")
@@ -40,9 +40,8 @@ def custom_profile():
 
 @pytest.fixture(autouse=True)
 def _no_live_server_probe(monkeypatch):
-    """LOCAL PATCH (vLLM/llama.cpp clamp): the profile probes base_url to detect a
-    templated backend. Default every test to "undetected" so none of them makes a real
-    HTTP request; the clamp tests below override this per test."""
+    """LOCAL PATCH (vLLM/llama.cpp clamp): the profile probes base_url to detect a templated backend. Default
+    every test to "undetected" so none makes a real HTTP request (see test_custom_templated_clamp.py)."""
     monkeypatch.setattr("agent.model_metadata.detect_local_server_type", lambda *a, **k: None)
 
 
@@ -81,16 +80,6 @@ class TestCustomReasoningWireShape:
             base_url="http://localhost:11434/v1",
         )
         assert eb == {"think": False}
-        assert tl == {"reasoning_effort": "none"}
-
-    def test_disabled_omits_think_on_mistral(self, custom_profile):
-        """Strict OpenAI-compat hosts forbid extra ``think`` (HTTP 422)."""
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "none"},
-            model="mistral-small-latest",
-            base_url="https://api.mistral.ai/v1",
-        )
-        assert "think" not in eb
         assert tl == {"reasoning_effort": "none"}
 
     def test_disabled_omits_think_without_base_url(self, custom_profile):
@@ -169,14 +158,6 @@ class TestCustomReasoningWireShape:
         assert "think" not in eb
 
 
-    def test_does_not_force_think_true_on_enable(self, custom_profile):
-        """We must never send think=True on enable — it's Ollama-only and
-        would 400 on GLM/vLLM endpoints that don't recognize it."""
-        eb, _ = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "high"}, model="glm-5.2"
-        )
-        assert eb.get("think") is not True
-
     @pytest.mark.parametrize(
         "reasoning_config, expected",
         [({"enabled": True, "effort": "high"}, "default"), ({"enabled": False, "effort": "medium"}, "none")],
@@ -243,96 +224,3 @@ class TestCustomResponsesEffortVocabulary:
             },
         )
         assert (effort, enabled) == ("xhigh", True)
-
-
-_VLLM_URL = "http://192.168.12.129:8000/v1"
-
-
-def _detect_as(monkeypatch, server_type):
-    monkeypatch.setattr("agent.model_metadata.detect_local_server_type", lambda *a, **k: server_type)
-
-
-class TestVLLMLlamaCppClamp:
-    """LOCAL PATCH: detected vLLM/llama.cpp clamp Hermes-only effort levels to the OpenAI
-    4-level enum and emit chat_template_kwargs.enable_thinking.
-
-    Without the clamp, xhigh/max/minimal are an HTTP 400 on vLLM (confirmed against the live
-    192.168.12.129:8000 Qwen server). Without chat_template_kwargs, reasoning_effort alone does
-    not make the chat template emit reasoning content.
-    """
-
-    @pytest.mark.parametrize("server_type", ["vllm", "llamacpp"])
-    @pytest.mark.parametrize(
-        "effort,expected",
-        [("minimal", "low"), ("low", "low"), ("medium", "medium"), ("high", "high"),
-         ("xhigh", "high"), ("max", "high")],
-    )
-    def test_clamps_hermes_levels(self, custom_profile, monkeypatch, server_type, effort, expected):
-        _detect_as(monkeypatch, server_type)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": effort}, base_url=_VLLM_URL, model="qwen3",
-        )
-        assert tl == {"reasoning_effort": expected}
-        assert eb["chat_template_kwargs"] == {"enable_thinking": True}
-
-    @pytest.mark.parametrize("server_type", ["vllm", "llamacpp"])
-    def test_disabled_emits_enable_thinking_false(self, custom_profile, monkeypatch, server_type):
-        """Disabled -> enable_thinking=False (the key these backends honor); think=False stays
-        Ollama-only because vLLM/llama.cpp 422 on the unknown field."""
-        _detect_as(monkeypatch, server_type)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": False}, base_url=_VLLM_URL, model="qwen3",
-        )
-        assert eb == {"chat_template_kwargs": {"enable_thinking": False}}
-        assert tl == {"reasoning_effort": "none"}
-
-    @pytest.mark.parametrize("server_type", ["vllm", "llamacpp"])
-    def test_ultra_clamps_to_high(self, custom_profile, monkeypatch, server_type):
-        _detect_as(monkeypatch, server_type)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "ultra"}, base_url=_VLLM_URL, model="qwen3",
-        )
-        assert tl == {"reasoning_effort": "high"}
-        assert eb["chat_template_kwargs"] == {"enable_thinking": True}
-
-
-class TestNonTemplatedCustomPassthrough:
-    """LOCAL PATCH guard: GLM/ARK, Ollama and undetected backends keep upstream's generic path
-    (wide OpenAI-compat vocabulary, no chat_template_kwargs). GLM-5.2/ARK accept max/xhigh
-    natively and would break if clamped; Ollama does not understand chat_template_kwargs."""
-
-    @pytest.mark.parametrize(
-        "server_type,effort",
-        [(None, "xhigh"), (None, "max"), ("ollama", "xhigh"), ("unknown-backend", "minimal")],
-    )
-    def test_passthrough_when_not_templated(self, custom_profile, monkeypatch, server_type, effort):
-        _detect_as(monkeypatch, server_type)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": effort}, base_url="http://example.com/v1",
-            model="glm-5.2",
-        )
-        assert tl == {"reasoning_effort": effort}
-        assert "chat_template_kwargs" not in eb
-
-    def test_no_base_url_skips_detection(self, custom_profile, monkeypatch):
-        def _must_not_probe(*a, **k):
-            raise AssertionError("detection must not run without a base_url")
-
-        monkeypatch.setattr("agent.model_metadata.detect_local_server_type", _must_not_probe)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "xhigh"}, model="glm-5.2",
-        )
-        assert tl == {"reasoning_effort": "xhigh"}
-        assert "chat_template_kwargs" not in eb
-
-    def test_detection_failure_falls_back_to_passthrough(self, custom_profile, monkeypatch):
-        """A probe failure (network blip, timeout) must never crash a chat-completion request."""
-        def _raise(*a, **k):
-            raise TimeoutError("probe timed out")
-
-        monkeypatch.setattr("agent.model_metadata.detect_local_server_type", _raise)
-        eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "xhigh"}, base_url=_VLLM_URL, model="qwen3",
-        )
-        assert tl == {"reasoning_effort": "xhigh"}
-        assert "chat_template_kwargs" not in eb

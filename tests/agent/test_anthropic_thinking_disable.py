@@ -61,6 +61,7 @@ class TestThinkingOffIsSentExplicitly:
 
     @pytest.mark.parametrize("model", ["anthropic/claude-fable-5", "claude-opus-5-5", "anthropic/claude-opus-5.5",
                                        "claude-mythos-5-1", "anthropic/claude-mythos-5.1",
+                                       "claude-fable-5-2",
                                        "claude-opus-5-6", "anthropic/claude-opus-5.6",
                                        "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"])
     def test_mandatory_thinking_models_keep_the_omission(self, model: str) -> None:

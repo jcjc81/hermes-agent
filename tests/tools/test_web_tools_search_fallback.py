@@ -1,6 +1,6 @@
-"""Tests for the web_search runtime fallback walk.
+"""Tests for the web_search runtime fallback walk (LOCAL PATCH, ``tools/web_search_fallback.py``).
 
-Covers the degradation path in ``tools.web_tools.web_search_tool``:
+Covers the degradation path behind ``tools.web_tools.web_search_tool``:
 
 - A primary provider that errors OR returns ``success: True`` with zero
   results must trigger the fallback walk (regression: SearXNG instances
@@ -76,7 +76,7 @@ def _run_search_tool(primary_name: str, registry: dict[str, Any]) -> dict[str, A
     with patch("tools.web_tools._get_search_backend", return_value=primary_name), \
          patch("agent.web_search_registry.get_provider", side_effect=lambda n: registry.get(n)), \
          patch("tools.web_tools._ensure_web_plugins_loaded"), \
-         patch("tools.interrupt.is_interrupted", return_value=False), \
+         patch("tools.context.is_interrupted", return_value=False), \
          patch.object(tools.web_tools._debug, "log_call"), \
          patch.object(tools.web_tools._debug, "save"), \
          patch("tools.web_tools_rescue._keyless_rescue_enabled", return_value=False):
@@ -232,7 +232,10 @@ class TestAllFallbacksExhausted:
 
         data = _run_search_tool("searxng", registry)
 
-        assert data == {"success": True, "data": {"web": []}}
+        # The primary's own empty answer stands, carrying upstream's "no real data" marker (_signal_empty_search).
+        assert data["success"] is True
+        assert data["data"] == {"web": []}
+        assert data["gather_aborted"] is True
 
     def test_all_failed_returns_primary_error(self):
         searxng, _ = _make_provider("searxng", error="primary boom")

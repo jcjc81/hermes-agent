@@ -12,19 +12,19 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
 import json
 import logging
 import os
-from typing import List, Any, Optional
+from typing import Any, List, Optional, overload
 # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
 _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
 
 from plugins.web.firecrawl.provider import _is_tool_gateway_ready, check_firecrawl_api_key
 from tools.debug_helpers import DebugSession
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists
-from tools.url_safety import async_is_safe_url
+from utils.url_safety import async_is_safe_url
 from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_search
 from tools.web_tools_truncate import _effective_char_limit, _trim_results, _truncate_results, convert_base64_images_to_links
 from tools.web_tools_extract import (
     _extract_safe_urls, _merge_in_order, _no_provider_error, _resolve_extract_provider, _result_entry,
-    _strict_selection_error, _validate_extract_urls,
+    _signal_empty_content, _strict_selection_error, _validate_extract_urls,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,7 +202,7 @@ def _get_extract_backend() -> str:
 def _ddgs_package_importable() -> bool:
     """ddgs is the only backend gated on package presence; single symbol so tests can patch it."""
     try:
-        import ddgs
+        import ddgs  # ty: ignore[import-not-found]  # optional dependency probed at runtime
         return True
     except ImportError:
         return False
@@ -211,7 +211,7 @@ def _ddgs_package_importable() -> bool:
 def _xai_available() -> bool:
     # Cheap probe only (env var OR auth.json OAuth): resolve_xai_http_credentials() may hit the network.
     try:
-        from tools.xai_http import has_xai_credentials
+        from hermes_cli.auth_xai import has_xai_credentials  # health: allow PLC0415 -- inside the try: an auth failure reads as xAI unavailable
         return has_xai_credentials()
     except Exception:
         return False
@@ -297,6 +297,14 @@ def _ensure_web_plugins_loaded() -> None:
         logger.warning("Web plugin discovery failed (non-fatal): %s", exc)
 
 
+@overload
+def _finish_debug(call_name: str, debug_call_data: dict, error_msg: None = None) -> None: ...
+
+
+@overload
+def _finish_debug(call_name: str, debug_call_data: dict, error_msg: str) -> str: ...
+
+
 def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str] = None) -> Optional[str]:
     """Log the call into the debug session; with *error_msg*, record it and return its ``tool_error`` envelope."""
     if error_msg is not None:
@@ -305,6 +313,27 @@ def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str
     _debug.log_call(call_name, debug_call_data)
     _debug.save()
     return None if error_msg is None else tool_error(error_msg)
+
+
+def _signal_empty_search(response_data: dict[str, Any]) -> dict[str, Any]:
+    """Name the failure when a search succeeded with zero results. A bare ``{"success": true, "data":
+    {"web": []}}`` reads as a finished lookup, and weak models invent the answer to fill it. The wording is
+    strong on purpose: a polite one-line notice measured no better than no notice. Provider failures
+    already carry ``success: false`` and an ``error``."""
+    data = response_data.get("data")
+    if not response_data.get("success") or not isinstance(data, dict) or data.get("web") != []:
+        return response_data
+    return {
+        **response_data,
+        "gather_aborted": True,
+        "gather_reason": "The search returned no results.",
+        "gather_instruction": (
+            "GATHER GATE: no real data was retrieved for this step. Do NOT invent, estimate, assume, or "
+            "fabricate any results, values, examples, or content to fill the gap. Report the gap honestly to "
+            "the user and either stop or retry the gather (different query, URL, or provider). Fabricated "
+            "placeholder data is a hard failure."
+        ),
+    }
 
 
 def web_search_tool(query: str, limit: int = 5) -> str:
@@ -322,13 +351,17 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         "original_response_size": 0, "final_response_size": 0,
     }
 
+    if not isinstance(query, str) or not query.strip():
+        # Every backend rejects an empty query; refusing here keeps the model's malformed call from
+        # walking the whole provider fallback chain and gives it an error it can act on.
+        return tool_error("web_search needs a non-empty 'query' string.", success=False)
     try:
-        from tools.interrupt import is_interrupted
+        from tools.context import is_interrupted
         if is_interrupted():
             return tool_error("Interrupted", success=False)
         # Sync only — every provider's search() is sync.
         _ensure_web_plugins_loaded()
-        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
+        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider  # ty: ignore[missing-module-member]  # dynamically exported by ProviderRegistry.export(globals())
         backend = _get_search_backend()
         provider = _wsp_get_provider(backend) if backend else None
         if provider is None or not provider.supports_search():
@@ -345,93 +378,19 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         else:
             logger.info("Web search via %s: '%s' (limit: %d)", provider.name, query, limit)
             response_data = _memoized_search(provider, query, limit)
+            # LOCAL PATCH: a failed or zero-result answer walks the other backends, free tiers first.
+            from tools.web_search_fallback import search_with_fallback_walk
+            response_data = search_with_fallback_walk(provider, query, limit, response_data)
 
-            # Fall back to other providers when the primary failed at runtime
-            # (e.g. out of credits, API error) OR returned zero results.
-            # Zero-result success is common when a provider's upstreams are
-            # degraded (e.g. a SearXNG instance whose scrape engines are all
-            # CAPTCHA-suspended answers ``success: true`` with an empty list);
-            # without this trigger the fallback walk below never fires and the
-            # empty answer silently propagates to the agent.
-            # Upstream's one-shot keyless-rescue is a different mechanism (single
-            # ring hop, next call retries keyed) and doesn't cover either case.
-            primary_failed = not response_data.get("success", True)
-            primary_empty = not (response_data.get("data") or {}).get("web")
-            if primary_failed or primary_empty:
-                from agent.web_search_registry import (
-                    _FALLBACK_PREFERENCE,
-                    get_provider as _wsp_get_provider2,
-                )
-                if primary_failed:
-                    primary_error = response_data.get("error", "unknown error")
-                    logger.warning(
-                        "Web search provider '%s' failed ('%s'), trying fallback providers",
-                        provider.name, primary_error,
-                    )
-                else:
-                    logger.warning(
-                        "Web search provider '%s' returned no results, trying fallback providers",
-                        provider.name,
-                    )
-                for fallback_name in _FALLBACK_PREFERENCE:
-                    if fallback_name == provider.name:
-                        continue
-                    fallback = _wsp_get_provider2(fallback_name)
-                    if not fallback or not fallback.supports_search() or not _walk_may_use(fallback):
-                        continue
-                    logger.info(
-                        "Web search fallback: trying '%s'", fallback_name,
-                    )
-                    try:
-                        fallback_data = fallback.search(query, limit)
-                    except Exception as exc:  # providers raise pre-flight errors by design (e.g. firecrawl unconfigured)
-                        logger.warning("Web search fallback '%s' raised: %s", fallback_name, exc, exc_info=True)
-                        continue
-                    if not fallback_data.get("success", True):
-                        logger.warning(
-                            "Web search fallback '%s' also failed: %s",
-                            fallback_name, fallback_data.get("error", "?"),
-                        )
-                        continue
-                    if not (fallback_data.get("data") or {}).get("web"):
-                        logger.info(
-                            "Web search fallback '%s' also returned no results",
-                            fallback_name,
-                        )
-                        continue
-                    logger.info(
-                        "Web search fallback '%s' succeeded", fallback_name,
-                    )
-                    response_data = fallback_data
-                    break
-                else:
-                    # No fallback produced results — keep the primary's
-                    # response so the agent sees the original outcome
-                    # (error or empty) rather than an intermediate one.
-                    pass
-
-        debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+        response_data = _signal_empty_search(response_data)
+        data_block = response_data.get("data")
+        debug_call_data["results_count"] = len(data_block.get("web", [])) if isinstance(data_block, dict) else 0
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
         debug_call_data["final_response_size"] = len(result_json)
         _finish_debug("web_search_tool", debug_call_data)
         return result_json
     except Exception as e:
         return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {e!s}")
-
-
-def _walk_may_use(provider) -> bool:
-    """LOCAL PATCH: may the empty/failed-search fallback walk call *provider*? Never the billed Nous gateway
-    (upstream's _managed_search_fallback owns that hop, managed search only), and the anonymous keyless ring
-    only when ``web.keyless_rescue`` allows it (upstream's switch for keyless fallback calls)."""
-    from plugins.web._common import BaseWebSearchProvider
-    from tools.web_tools_rescue import _keyless_rescue_enabled, _ring_vendor_keyless
-    if provider.name == "firecrawl":
-        from plugins.web.firecrawl.provider import is_managed_route
-        if is_managed_route("search"):
-            return False
-    if isinstance(provider, BaseWebSearchProvider) and provider.KEYLESS and _ring_vendor_keyless(provider.name):
-        return _keyless_rescue_enabled()
-    return True
 
 
 def _memoized_search(provider, query: str, limit: int) -> dict:
@@ -524,7 +483,7 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
         debug_call_data["original_response_size"] = len(json.dumps({"results": results}))
         debug_call_data["processing_applied"].append("truncate_and_store")
         _truncate_results(results, _effective_char_limit(char_limit), debug_call_data)
-        trimmed = _trim_results(results)
+        trimmed = _trim_results(_signal_empty_content(results))
         result_json = (
             json.dumps({"results": trimmed}, indent=2, ensure_ascii=False) if trimmed
             else tool_error("Content was inaccessible or not found")
@@ -601,7 +560,7 @@ from tools.registry import registry, tool_error
 
 WEB_SEARCH_SCHEMA = {
     "name": "web_search",
-    "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+    "description": "Search the web: returns titles, URLs and snippets. Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -611,7 +570,7 @@ WEB_SEARCH_SCHEMA = {
             },
             "limit": {
                 "type": "integer",
-                "description": "Maximum number of results to return. Defaults to 5.",
+                "description": "Maximum number of results to return.",
                 "minimum": 1,
                 "maximum": 100,
                 "default": 5
@@ -630,7 +589,7 @@ WEB_EXTRACT_SCHEMA = {
             "urls": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "List of URLs to extract content from (max 5 URLs per call)",
+                "description": "List of URLs to extract content from",
                 "maxItems": 5
             },
             "char_limit": {

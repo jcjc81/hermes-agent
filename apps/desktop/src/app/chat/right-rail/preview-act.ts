@@ -29,8 +29,10 @@
 
 import { actEngineSource, type PreviewActAction, type PreviewActResult } from '@/lib/preview-act/act-in-page'
 import { watchInPage } from '@/lib/preview-act/watch-in-page'
+import { isOffscreenRequest, previewAccess } from '@/store/preview'
 import type { PreviewOwner } from '@/store/preview-ownership'
 
+import { activePreviewTabFor } from './preview-active-tab'
 import {
   clearCharsBack,
   clickAt,
@@ -98,6 +100,16 @@ const NAVIGATED =
  *  navigation: nothing this action did could have moved the page. */
 const UNANSWERED =
   'The page did not answer in time, so no input was sent. Call elements to see whether it is still the same page.'
+
+/** The menu a click opens is not part of the page, so no ref can reach it. */
+const DROPDOWN_MENU = "This dropdown's menu is outside the page. To choose, use type with the option's text."
+
+/** Nothing was sent: the chat went away while its page was waking. */
+const CHAT_CLOSED = 'The chat was closed before the action started.'
+
+/** A page used through another chat's pin stopped being shared mid-action. */
+const NO_LONGER_SHARED =
+  'Stopped: this page belongs to another chat and is no longer shared with this one, because the user moved to another chat or unpinned it. Input already sent stays. Open a page of your own to go on.'
 
 /** A fingerprint of the overlay's source, so the guest page can tell that the
  *  code it is running has changed underneath it.
@@ -180,9 +192,12 @@ ${preamble()}
   // click that never reached the page is indistinguishable from one the page
   // ignored, and the agent would report success either way.
   w.__hermesHit = null;
-  document.addEventListener('pointerdown', function (e) {
-    w.__hermesHit = { tag: e.target ? e.target.tagName : '?', trusted: e.isTrusted === true };
-  }, { capture: true, once: true });
+  // A press inside a frame is only seen by that frame's own document.
+  [document].concat(holder.aimed.ownerDocument === document ? [] : holder.aimed.ownerDocument).forEach(function (seenBy) {
+    seenBy.addEventListener('pointerdown', function (e) {
+      w.__hermesHit = { tag: e.target ? e.target.tagName : '?', trusted: e.isTrusted === true };
+    }, { capture: true, once: true });
+  });
   // Measure again once the scroll has stopped: real input is aimed at a fixed
   // viewport coordinate, so it has to be where the target ENDS UP.
   return restAfterScroll().then(function () {
@@ -193,9 +208,11 @@ ${preamble()}
     // that is still outside the viewport after we scrolled to it is hidden, not
     // placed, and aiming at it would drive the cursor off into a corner and
     // click whatever happens to be under that coordinate.
+    // Says which of the two is at fault: a bare "still off-screen" was read as
+    // the pane being parked, and the agent gave up on a page that had answered.
     if (at && (at.x < 0 || at.y < 0 || at.x > window.innerWidth || at.y > window.innerHeight)) {
       return JSON.stringify({
-        error: 'That element is still off-screen after scrolling to it, so it is hidden rather than clickable. Call elements again for what is really on the page.',
+        error: 'That target is hidden: after scrolling to it, it is still outside the page view. The page itself is live and answering, so the target is the problem, not the browser pane. Call elements again and act by one of those refs.',
         success: false
       });
     }
@@ -203,6 +220,18 @@ ${preamble()}
   });
 })()`
 }
+
+/** The element that really holds focus, as source for the page scripts:
+ *  `document.activeElement` stops at the host of a shadow root and at a frame. */
+const FOCUSED_ELEMENT = `(function () {
+  var at = document.activeElement;
+  for (var inner = at; inner; ) {
+    at = inner;
+    var tree = at.shadowRoot || (/^I?FRAME$/.test(at.tagName) && at.contentDocument);
+    inner = tree ? tree.activeElement : null;
+  }
+  return at;
+})()`
 
 /** After the locate click: the located editable must itself be
  *  document.activeElement. A click that only mounts the editor leaves focus
@@ -212,15 +241,21 @@ function buildFocusProbeScript(): string {
 ${preamble()}
   // hermes-focus-probe
   var aimed = holder.aimed;
-  var active = document.activeElement;
   var tag = aimed && aimed.tagName ? aimed.tagName : '';
   var editable = !!(aimed && (aimed.isContentEditable === true || tag === 'INPUT' || tag === 'TEXTAREA'));
-  var focused = editable && active === aimed;
-  return Promise.resolve(JSON.stringify({
-    focused: focused,
-    success: true,
-    tag: active && active.tagName ? active.tagName : ''
-  }));
+  // The click travels apart from this script and can land after it, most of
+  // all the first one into a frame. Give it a moment before saying it missed.
+  var look = function (left) {
+    var active = ${FOCUSED_ELEMENT};
+    var focused = editable && active === aimed;
+    if (editable && !focused && left > 0) { return wait(30).then(function () { return look(left - 1); }); }
+    return Promise.resolve(JSON.stringify({
+      focused: focused,
+      success: true,
+      tag: active && active.tagName ? active.tagName : ''
+    }));
+  };
+  return look(15);
 })()`
 }
 
@@ -354,7 +389,7 @@ ${preamble()}
 function buildFieldStateScript(): string {
   return `(function () {
     try {
-      var el = document.activeElement;
+      var el = ${FOCUSED_ELEMENT};
       if (!el) { return JSON.stringify({ success: true, field: false, len: -1 }); }
       var value = '';
       var hasStart = false;
@@ -444,7 +479,7 @@ async function replaceExisting(
 function buildDirectSetScript(text: string): string {
   return `(function () {
     try {
-      var el = document.activeElement;
+      var el = ${FOCUSED_ELEMENT};
       if (!el) { return JSON.stringify({ success: false, error: 'no focused field' }); }
       var setVal = null;
       if (el.tagName === 'TEXTAREA') { setVal = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; }
@@ -453,7 +488,7 @@ function buildDirectSetScript(text: string): string {
       else if ('value' in el) { el.value = ${JSON.stringify(text)}; }
       else if (el.isContentEditable) { el.textContent = ${JSON.stringify(text)}; }
       else { return JSON.stringify({ success: false, error: 'not a text field' }); }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return JSON.stringify({ success: true });
     } catch (err) {
@@ -573,11 +608,25 @@ function describeDone(action: PreviewActAction, target: string): string {
   return 'clicked ' + target
 }
 
+/** What has focus instead of the located field, or null when the field has it. */
+async function focusedElsewhere(run: PreviewScriptRunner): Promise<null | string> {
+  const probe = await runJson(run, buildFocusProbeScript())
+
+  if (probe.kind !== 'answered') {
+    return 'the page'
+  }
+
+  const { focused, tag } = probe.result as { focused?: boolean; tag?: string }
+
+  return focused === true ? null : String(tag || 'the page')
+}
+
 /** Look at the target, walk the pointer over, and act on it for real. */
 async function driveAction(
   run: PreviewScriptRunner,
   input: PreviewInputHandle,
   action: PreviewActAction,
+  takeFocus: () => void,
   signal?: AbortSignal
 ): Promise<PreviewActResult> {
   // A key press must not be preceded by a click — that would activate the
@@ -607,6 +656,12 @@ async function driveAction(
 
   await glideTo(input, found.point)
 
+  // Keys and clicks cannot reach a native dropdown's menu, so the engine picks
+  // the option itself.
+  if (action.kind === 'type' && found.tag === 'SELECT') {
+    return runScripted(run, action, SETTLE_MS)
+  }
+
   if (action.kind === 'click') {
     await clickAt(input)
   } else if (action.kind === 'type') {
@@ -623,7 +678,7 @@ async function driveAction(
       return stoppedType(signal, 0, text.length)
     }
 
-    input.focus()
+    takeFocus()
     await clickAt(input)
 
     if (signal?.aborted) {
@@ -633,15 +688,11 @@ async function driveAction(
     // The click is what is supposed to move DOM focus. webContents focus is
     // not that — refuse unless the located editable is now activeElement,
     // before select-all or any character.
-    const probe = await runJson(run, buildFocusProbeScript())
-    const focused = probe.kind === 'answered' && (probe.result as { focused?: boolean }).focused === true
+    const elsewhere = await focusedElsewhere(run)
 
-    if (!focused) {
-      const active =
-        probe.kind === 'answered' ? String((probe.result as { tag?: string }).tag || 'the page') : 'the page'
-
+    if (elsewhere) {
       return {
-        error: `target is not focused (${active}); nothing typed`,
+        error: `target is not focused (${elsewhere}); nothing typed`,
         success: false
       }
     }
@@ -680,7 +731,7 @@ async function driveAction(
       }
     }
 
-    input.focus()
+    takeFocus()
     await pressKey(input, key)
   }
   // hover is the glide and nothing else — the pointer is already sitting on the
@@ -709,7 +760,12 @@ async function driveAction(
     }
   }
 
-  return { ...result, acted, note: hitNote(hit), success: true }
+  return { ...result, acted, note: hitNote(hit) ?? menuNote(action, found), success: true }
+}
+
+/** Say where the menu went, since the re-read after the click shows no change. */
+function menuNote(action: PreviewActAction, found: PreviewActResult): string | undefined {
+  return action.kind === 'click' && found.tag === 'SELECT' ? DROPDOWN_MENU : undefined
 }
 
 /** Flag a click the overlay intercepted, which would otherwise look like a page
@@ -763,7 +819,7 @@ async function driveScroll(
 
   // A person does not move the mouse to scroll; the wheel turns wherever their
   // hand already is. Only send it somewhere if it has never been anywhere.
-  if (!pointerPlaced() && anchor.point) {
+  if (!pointerPlaced(input) && anchor.point) {
     await glideTo(input, anchor.point)
   }
 
@@ -781,11 +837,13 @@ async function driveScroll(
 /** Run one action against the page of the ACTIVE tab among those `owner`
  *  (the requesting session's stored id; omitted = the focused session) may
  *  see. `kind` is a bare string: the verb arrives off the wire, and the
- *  history ones never reach the in-page engine. */
+ *  history ones never reach the in-page engine. `mayStart` is asked once the
+ *  page is awake, since the chat can be closed while it wakes. */
 export async function actOnActivePreview(
   action: Omit<PreviewActAction, 'kind'> & { kind: string },
   signal?: AbortSignal,
-  owner?: PreviewOwner
+  owner?: PreviewOwner,
+  mayStart: () => boolean = () => true
 ): Promise<PreviewActResult> {
   const nav = NAV_ACTIONS.find(verb => verb === action.kind)
 
@@ -809,15 +867,45 @@ export async function actOnActivePreview(
     return { error: NOTHING_OPEN, success: false }
   }
 
-  const run: PreviewScriptRunner = (code, tripSignal) =>
-    runner(code, signal && tripSignal ? AbortSignal.any([signal, tripSignal]) : (signal ?? tripSignal))
+  const tabId = activePreviewTabFor(owner)?.id
+  const mayAct = tabId ? previewAccess(owner, tabId) : () => true
 
-  const input = activePreviewInput(owner)
-  const perform = () => actWithChannels(action as PreviewActAction, run, input, signal)
-
-  if (!runner.withActivity) {
-    return perform()
+  // Asked before every script and input event: the page was looked up once, and
+  // the user can switch chats or unpin it while the action is still running.
+  const requireAccess = () => {
+    if (!mayAct()) {
+      throw new Error(NO_LONGER_SHARED)
+    }
   }
+
+  const run: PreviewScriptRunner = (code, tripSignal) => {
+    requireAccess()
+
+    return runner(code, signal && tripSignal ? AbortSignal.any([signal, tripSignal]) : (signal ?? tripSignal))
+  }
+
+  const page = activePreviewInput(owner)
+
+  const input: PreviewInputHandle | null = page && {
+    focus: page.focus,
+    page,
+    send: event => {
+      requireAccess()
+      page.send(event)
+    }
+  }
+
+  // Focusing the page takes the keyboard from the composer. A page pinned into
+  // the chat on screen is visible there, so a chat that is not in front must
+  // not: the user's next keys would go into the page. Checked at the moment of
+  // use, since the user can switch chats mid-action.
+  const takeFocus = () => {
+    if (!isOffscreenRequest(owner)) {
+      input?.focus()
+    }
+  }
+
+  const perform = () => actWithChannels(action as PreviewActAction, run, input, takeFocus, signal)
 
   // The first script's deadline has not started while wake acquisition waits.
   // Bound that wait too, without imposing a deadline on long typing actions.
@@ -826,10 +914,14 @@ export async function actOnActivePreview(
   const activitySignal = signal ? AbortSignal.any([signal, acquisition.signal]) : acquisition.signal
 
   try {
-    return await runner.withActivity(() => {
+    if (!runner.withActivity) {
+      return await perform()
+    }
+
+    return await runner.withActivity(async () => {
       clearTimeout(timeout)
 
-      return perform()
+      return mayStart() ? perform() : { error: CHAT_CLOSED, success: false }
     }, activitySignal)
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error), success: false }
@@ -842,6 +934,7 @@ async function actWithChannels(
   typed: PreviewActAction,
   run: PreviewScriptRunner,
   input: PreviewInputHandle | null,
+  takeFocus: () => void,
   signal?: AbortSignal
 ): Promise<PreviewActResult> {
   // Annotation, not interaction: nothing is clicked, nothing settles, and the
@@ -859,7 +952,7 @@ async function actWithChannels(
   }
 
   if (input && DRIVEN.indexOf(typed.kind) !== -1) {
-    return driveAction(run, input, typed, signal)
+    return driveAction(run, input, typed, takeFocus, signal)
   }
 
   // A plain page scroll is a wheel gesture. Jumping to an end is not — no hand
@@ -870,7 +963,15 @@ async function actWithChannels(
     return driveScroll(run, input, typed)
   }
 
-  const settle = typed.kind === 'elements' ? 0 : SETTLE_MS
+  return runScripted(run, typed, typed.kind === 'elements' ? 0 : SETTLE_MS)
+}
+
+/** Let the engine act by itself, with no real input, and re-read the page. */
+async function runScripted(
+  run: PreviewScriptRunner,
+  typed: PreviewActAction,
+  settle: number
+): Promise<PreviewActResult> {
   const scripted = await runJson(run, buildScriptedScript(typed, settle))
 
   if (scripted.kind === 'failed') {

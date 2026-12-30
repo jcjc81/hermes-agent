@@ -55,8 +55,8 @@ _BLOCK_SIGNATURE_TEXT_CHARS = 500
 
 def _load_safety_tools():
     """Lazy-import safety helpers to avoid circular deps at module load."""
-    from tools.url_safety import is_safe_url
     from tools.website_policy import check_website_access
+    from utils.url_safety import is_safe_url
     return is_safe_url, check_website_access
 
 
