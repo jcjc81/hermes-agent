@@ -192,6 +192,7 @@
     "plugins/model-providers/anthropic/__init__.py hermes_cli.models._anthropic_models_url": 1,
     "plugins/model-providers/anthropic/__init__.py hermes_cli.models._anthropic_next_cursor": 1,
     "plugins/model-providers/commandcode/__init__.py providers.base._profile_user_agent": 1,
+    "plugins/model-providers/custom/__init__.py agent.model_metadata.detect_local_server_type": 1,
     "plugins/model-providers/custom/__init__.py agent.reasoning_effort.OPENAI_COMPAT_WIRE_EFFORTS": 1,
     "plugins/model-providers/custom/__init__.py utils.base_url_host_matches": 1,
     "plugins/model-providers/deepinfra/__init__.py agent.reasoning_effort.OPENAI_COMPAT_WIRE_EFFORTS": 1,
@@ -625,6 +626,7 @@
     "plugins/web/tavily/provider.py plugins.web._common.setup_schema": 1,
     "plugins/web/tavily/provider.py plugins.web._common.title_hit": 1,
     "plugins/web/tavily/provider.py plugins.web._common.use_keyless": 1,
+    "plugins/web/trafilatura/provider.py tools.website_policy.check_website_access": 1,
     "plugins/web/xai/provider.py plugins.web._common.BaseWebSearchProvider": 1,
     "plugins/web/xai/provider.py plugins.web._common.search_fail": 1,
     "plugins/web/xai/provider.py plugins.web._common.search_ok": 1,
@@ -646,6 +648,7 @@
     "tools/browser_session_cloud.py plugins.browser.browserbase.provider": 1,
     "tools/image_generation_managed.py plugins.image_gen.krea": 1,
     "tools/image_generation_tool.py plugins.image_gen.krea": 3,
+    "tools/web_search_fallback.py plugins.web.firecrawl.provider": 1,
     "tools/web_tools.py plugins.web.firecrawl.provider": 1,
     "tools/web_tools_rescue.py plugins.web.firecrawl.provider": 1
   },
