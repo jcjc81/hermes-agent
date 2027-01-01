@@ -518,10 +518,28 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
                     "expires_at": time.time() + ttl * 3600, "stop_cause": cause}
 
 
+def _served_profile_dbs() -> list[Any]:
+    """The stores a child of THIS gateway process can have a record in: the profiles it serves.
+
+    LOCAL PATCH: ``_profile_dbs`` lists every installed profile, and opening a store for writing upgrades its
+    schema. A profile pinned ``gateway.standalone: true`` runs its own gateway, possibly on an older release, so
+    its store is not ours to open; a gateway that is itself pinned serves only its own profile."""
+    from hermes_cli.profiles import get_active_profile_name, get_profile_dir, profile_is_standalone, profiles_to_serve
+    from persistence_assembly import profile_scope, store_exists
+    active = get_active_profile_name() or "default"
+    own = Path(get_profile_dir(active))
+    if active != "default" and profile_is_standalone(own):
+        homes = [own]
+    else:
+        homes = [Path(home) for _name, home in profiles_to_serve(multiplex=True, include_parked=True)]
+        homes += [] if own in homes else [own]
+    return [scope for scope in (profile_scope(home=home) for home in homes) if store_exists(scope)]
+
+
 def note_gateway_shutdown() -> int:
-    """Gateway shutdown is about to stop this process's children: mark them first (in memory and on every profile's
-    running records), so each reads as a restart (resumable) rather than a user stop however its run ends, a
-    SIGKILL mid-unwind included. Returns how many records were marked."""
+    """Gateway shutdown is about to stop this process's children: mark them first (in memory and on the
+    running records of every profile it serves), so each reads as a restart (resumable) rather than a user stop
+    however its run ends, a SIGKILL mid-unwind included. Returns how many records were marked."""
     from agent.subagents.registry import _active_subagents, _active_subagents_lock
     with _active_subagents_lock:
         live = [r.get("agent") for r in _active_subagents.values()]
@@ -529,7 +547,7 @@ def note_gateway_shutdown() -> int:
         if agent is not None:
             agent._delegate_stop_cause = GATEWAY_SHUTDOWN
     marked = 0
-    for db in _profile_dbs():
+    for db in _served_profile_dbs():
         marked += _write(db, lambda ledger: ledger.mark_subagents_gateway_shutdown(owner_pid=os.getpid())) or 0
     return marked
 
